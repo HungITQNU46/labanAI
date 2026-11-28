@@ -5,11 +5,30 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const vm = require('node:vm');
 const children = require('node:child_process');
 const servicePath = require.resolve('../src/services/riasec27Service');
 const service = require(servicePath);
 const answers = [5,5,2,5,5,1,1,2,4,2,1,2,5,2,2,4,4,1,3,5,2,2,4,2,4,5,4];
+
+test('runtime integrity hashes match the current catalog, manifest, and model artifacts', () => {
+    const configPath = path.join(__dirname, '../research/riasec27_ml_top3_v0/ranking_config.json');
+    const config = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    const configDir = path.dirname(configPath);
+    const sha256 = (filePath) => crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+
+    const referencePath = path.resolve(configDir, config.reference_catalog.relative_path);
+    assert.equal(sha256(referencePath), config.reference_catalog.expected_sha256, 'reference catalog');
+
+    const manifestPath = path.resolve(configDir, config.model_dependencies.manifest_relative_path);
+    assert.equal(sha256(manifestPath), config.model_dependencies.expected_manifest_sha256, 'model manifest');
+
+    const modelsDir = path.resolve(configDir, config.model_dependencies.models_dir_relative_path);
+    for (const [domain, artifact] of Object.entries(config.model_dependencies.artifacts)) {
+        assert.equal(sha256(path.join(modelsDir, artifact.file)), artifact.sha256, `${domain} model artifact`);
+    }
+});
 
 async function withMockWorker(t, chunks, exitCode, run) {
     let spawnOptions;

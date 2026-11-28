@@ -34,7 +34,7 @@
   },
   "model_dependencies": {
     "manifest_relative_path": "../riasec27_q5_models_v1/models_manifest.json",
-    "expected_manifest_sha256": "12a4271a06d7df22f3fa30cf1c81b6a2bacd0eb3982367fa2895da0e41becd15",
+    "expected_manifest_sha256": "89deb01810b0b3dcad9a74dc1b5616c673935f1aecb82ae129ed4b688cdbf4dc",
     "models_dir_relative_path": "../riasec27_q5_models_v1",
     "artifacts": {
       "R": {
@@ -86,7 +86,7 @@
   },
   "reference_catalog": {
     "relative_path": "../riasec27_top3_b1_v0/reference.json",
-    "expected_sha256": "229133218552bd407d2b0fb5cf2ef0e419cb940e321cfccb2fbb50acccdd6bb5",
+    "expected_sha256": "0e9c22f298c5bf36574f57bccc53efe3f49dc64745729c05a56087870c1761e6",
     "allowed_status": ["READY_FOR_PROTOTYPE"],
     "expected_ready_count": 21,
     "onet_version": "30.2"
