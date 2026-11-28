@@ -231,7 +231,7 @@ async function runEvaluationTests() {
         // STEP 2: Verify /evaluation Opens at Academic Profile, then RIASEC27 Survey
         // =========================================================================
         console.log('\n--- STEP 2: Checking /evaluation Direct RIASEC27 Survey ---');
-        await evaluate("Array.from(document.querySelectorAll('#layout-container a[href=\"/evaluation\"]')).find(a=>a.textContent.includes('Định hướng AI')).click()");
+        await evaluate("Array.from(document.querySelectorAll('#layout-container a[href=\"/evaluation\"]')).find(a=>a.textContent.includes('Đánh giá hướng nghiệp')).click()");
         await waitFor("document.getElementById('questions-list')?.children?.length === 27", '27 questions rendered');
         assert.equal(await evaluate('location.pathname'), '/evaluation');
         await evaluate("document.querySelector('main a[href=\"/\"]').click()");
