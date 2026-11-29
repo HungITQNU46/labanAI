@@ -311,7 +311,7 @@ html.dark .kpi-card-evals {
 
 /* Cột biểu đồ Gradient Ngọc Bích -> Cyan -> Tím */
 .cyber-chart-bar {
-    background: linear-gradient(180deg, #2AF598 0%, #00B4D8 48%, #7B2CBF 100%) !important;
+    background: linear-gradient(180deg, #00B4D8 48%, #7B2CBF 100%) !important;
     box-shadow: 0 4px 16px -2px rgba(0, 180, 216, 0.35);
 }
 

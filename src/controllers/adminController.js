@@ -76,6 +76,118 @@ function getTimeframeInfo(timeframe, query = {}) {
 }
 
 // ==========================================
+// PIPELINE DÙNG CHUNG CHO KẾT QUẢ ĐÁNH GIÁ (RIASEC27 + DỮ LIỆU CŨ)
+// ==========================================
+function getEvaluationEffectiveDateStages() {
+    return [
+        {
+            $lookup: {
+                from: ChiTietDanhGia.collection.name,
+                localField: '_id',
+                foreignField: 'id_ketQua',
+                as: '_detail'
+            }
+        },
+        {
+            $addFields: {
+                _parsedDate: {
+                    $convert: {
+                        input: {
+                            $ifNull: [
+                                '$thoiGian',
+                                { $arrayElemAt: ['$_detail.thoiGian', 0] }
+                            ]
+                        },
+                        to: 'date',
+                        onError: null,
+                        onNull: null
+                    }
+                }
+            }
+        }
+    ];
+}
+
+async function aggregateRecommendedMajors() {
+    const majorAgg = await KetQuaDanhGia.aggregate([
+        {
+            $project: {
+                entries: {
+                    $cond: [
+                        {
+                            $and: [
+                                { $isArray: '$riasec27.ml.top3' },
+                                { $gt: [{ $size: '$riasec27.ml.top3' }, 0] }
+                            ]
+                        },
+                        {
+                            $map: {
+                                input: '$riasec27.ml.top3',
+                                as: 'm',
+                                in: {
+                                    name: '$$m.major_name_vi',
+                                    score: {
+                                        $cond: [
+                                            { $isNumber: '$$m.pearson_r' },
+                                            { $multiply: [{ $divide: [{ $add: ['$$m.pearson_r', 1] }, 2] }, 100] },
+                                            null
+                                        ]
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            $map: {
+                                input: {
+                                    $zip: {
+                                        inputs: [
+                                            { $ifNull: ['$nganhHoc', []] },
+                                            { $ifNull: ['$tiLe', []] }
+                                        ],
+                                        useLongestLength: true,
+                                        defaults: [null, null]
+                                    }
+                                },
+                                as: 'pair',
+                                in: {
+                                    name: { $arrayElemAt: ['$$pair', 0] },
+                                    score: { $arrayElemAt: ['$$pair', 1] }
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+        { $unwind: '$entries' },
+        {
+            $match: {
+                'entries.name': { $type: 'string', $ne: '' }
+            }
+        },
+        {
+            $group: {
+                _id: '$entries.name',
+                count: { $sum: 1 },
+                avgMatch: { $avg: '$entries.score' }
+            }
+        },
+        { $sort: { count: -1, avgMatch: -1, _id: 1 } }
+    ]);
+
+    const totalHits = majorAgg.reduce((sum, item) => sum + item.count, 0) || 1;
+    const allMajors = majorAgg.map((item, index) => ({
+        rank: index + 1 < 10 ? `0${index + 1}` : `${index + 1}`,
+        name: item._id,
+        count: item.count,
+        percentage: Math.round((item.count / totalHits) * 100),
+        avgMatch: Number.isFinite(item.avgMatch) ? item.avgMatch.toFixed(1) : '0.0'
+    }));
+
+    return { totalHits, allMajors };
+}
+
+// ==========================================
 // HÀM TÍNH TỐC ĐỘ TRONG TUẦN (THỨ 2 -> CHỦ NHẬT)
 // ==========================================
 function getCurrentWeekRange() {
@@ -138,6 +250,39 @@ async function getWeeklySeries(Model, dateField, monday, sunday) {
     return series; // [T2, T3, T4, T5, T6, T7, CN]
 }
 
+async function getWeeklyEvaluationsSeries(monday, sunday) {
+    const records = await KetQuaDanhGia.aggregate([
+        ...getEvaluationEffectiveDateStages(),
+        {
+            $match: {
+                _parsedDate: { $gte: monday, $lte: sunday }
+            }
+        },
+        {
+            $group: {
+                _id: {
+                    $dateToString: {
+                        format: '%d/%m/%Y',
+                        date: '$_parsedDate',
+                        timezone: '+07:00'
+                    }
+                },
+                count: { $sum: 1 }
+            }
+        }
+    ]);
+
+    const series = [];
+    for (let i = 0; i < 7; i++) {
+        const d = new Date(monday);
+        d.setDate(monday.getDate() + i);
+        const key = formatDateVN(d);
+        const found = records.find((r) => r._id === key);
+        series.push(found ? found.count : 0);
+    }
+    return series;
+}
+
 async function countRecordsSince(Model, dateField, sinceDate) {
     const result = await Model.aggregate([
         {
@@ -158,12 +303,21 @@ async function countRecordsSince(Model, dateField, sinceDate) {
     return result[0]?.total || 0;
 }
 
+async function countEvaluationsSince(sinceDate) {
+    const result = await KetQuaDanhGia.aggregate([
+        ...getEvaluationEffectiveDateStages(),
+        { $match: { _parsedDate: { $gt: sinceDate } } },
+        { $count: 'total' }
+    ]);
+    return result[0]?.total || 0;
+}
+
 async function buildWeeklySparklines() {
     const { monday, sunday } = getCurrentWeekRange();
     const [users, news, evaluations] = await Promise.all([
         getWeeklySeries(User, 'createdAt', monday, sunday),
         getWeeklySeries(TinTuc, 'pubDate', monday, sunday),
-        getWeeklySeries(ChiTietDanhGia, 'thoiGian', monday, sunday)
+        getWeeklyEvaluationsSeries(monday, sunday)
     ]);
 
     return {
@@ -178,56 +332,24 @@ async function buildWeeklySparklines() {
 // 1. Render Dashboard
 const getAdminDashboard = async (req, res) => {
     try {
-        const [usersList, totalEvaluations, totalNews, weeklySparklines] = await Promise.all([
+        const [usersList, totalEvaluations, totalNews, weeklySparklines, { allMajors }] = await Promise.all([
             User.find().sort({ _id: -1 }).lean(),
             KetQuaDanhGia.countDocuments(),
             TinTuc.countDocuments(),
-            buildWeeklySparklines()
+            buildWeeklySparklines(),
+            aggregateRecommendedMajors()
         ]);
 
         const totalUsers = usersList.length;
-
-        const majorAgg = await KetQuaDanhGia.aggregate([
-            {
-                $project: {
-                    pairs: {
-                        $zip: {
-                            inputs: [
-                                { $ifNull: ['$nganhHoc', []] },
-                                { $ifNull: ['$tiLe', []] }
-                            ]
-                        }
-                    }
-                }
-            },
-            { $unwind: '$pairs' },
-            {
-                $group: {
-                    _id: { $arrayElemAt: ['$pairs', 0] },
-                    count: { $sum: 1 },
-                    avgMatch: { $avg: { $arrayElemAt: ['$pairs', 1] } }
-                }
-            },
-            { $sort: { count: -1, avgMatch: -1 } }
-        ]);
-
-        const totalHits = majorAgg.reduce((sum, item) => sum + item.count, 0) || 1;
-        const popularMajors = majorAgg.length > 0
-            ? majorAgg.slice(0, 3).map((item, index) => ({
-                rank: `0${index + 1}`,
-                name: item._id,
-                count: item.count,
-                percentage: Math.round((item.count / totalHits) * 100),
-                avgMatch: item.avgMatch ? item.avgMatch.toFixed(1) : '0'
-            }))
-            : [];
+        const popularMajors = allMajors.slice(0, 3);
 
         const { startDate, endDate, subtitle } = getTimeframeInfo('7days');
-        const chartRecords = await ChiTietDanhGia.aggregate([
-            { $match: { thoiGian: { $gte: startDate, $lte: endDate } } },
+        const chartRecords = await KetQuaDanhGia.aggregate([
+            ...getEvaluationEffectiveDateStages(),
+            { $match: { _parsedDate: { $gte: startDate, $lte: endDate } } },
             {
                 $group: {
-                    _id: { $dateToString: { format: '%d/%m/%Y', date: '$thoiGian', timezone: '+07:00' } },
+                    _id: { $dateToString: { format: '%d/%m/%Y', date: '$_parsedDate', timezone: '+07:00' } },
                     count: { $sum: 1 }
                 }
             }
@@ -276,11 +398,12 @@ const getConsultationStatsAPI = async (req, res) => {
         const { startDate, endDate, subtitle, isSingleDay } = getTimeframeInfo(timeframe, req.query);
 
         if (isSingleDay) {
-            const hourlyRecords = await ChiTietDanhGia.aggregate([
-                { $match: { thoiGian: { $gte: startDate, $lte: endDate } } },
+            const hourlyRecords = await KetQuaDanhGia.aggregate([
+                ...getEvaluationEffectiveDateStages(),
+                { $match: { _parsedDate: { $gte: startDate, $lte: endDate } } },
                 {
                     $group: {
-                        _id: { $hour: { date: '$thoiGian', timezone: '+07:00' } },
+                        _id: { $hour: { date: '$_parsedDate', timezone: '+07:00' } },
                         count: { $sum: 1 }
                     }
                 }
@@ -301,11 +424,12 @@ const getConsultationStatsAPI = async (req, res) => {
             return res.json({ success: true, subtitle, chartData, isSingleDay: true });
         }
 
-        const dailyRecords = await ChiTietDanhGia.aggregate([
-            { $match: { thoiGian: { $gte: startDate, $lte: endDate } } },
+        const dailyRecords = await KetQuaDanhGia.aggregate([
+            ...getEvaluationEffectiveDateStages(),
+            { $match: { _parsedDate: { $gte: startDate, $lte: endDate } } },
             {
                 $group: {
-                    _id: { $dateToString: { format: '%d/%m/%Y', date: '$thoiGian', timezone: '+07:00' } },
+                    _id: { $dateToString: { format: '%d/%m/%Y', date: '$_parsedDate', timezone: '+07:00' } },
                     count: { $sum: 1 }
                 }
             }
@@ -342,38 +466,7 @@ const getConsultationStatsAPI = async (req, res) => {
 // 3. API lấy TẤT CẢ các ngành AI từng đề xuất
 const getAllRecommendedMajorsAPI = async (req, res) => {
     try {
-        const majorAgg = await KetQuaDanhGia.aggregate([
-            {
-                $project: {
-                    pairs: {
-                        $zip: {
-                            inputs: [
-                                { $ifNull: ['$nganhHoc', []] },
-                                { $ifNull: ['$tiLe', []] }
-                            ]
-                        }
-                    }
-                }
-            },
-            { $unwind: '$pairs' },
-            {
-                $group: {
-                    _id: { $arrayElemAt: ['$pairs', 0] },
-                    count: { $sum: 1 },
-                    avgMatch: { $avg: { $arrayElemAt: ['$pairs', 1] } }
-                }
-            },
-            { $sort: { count: -1, avgMatch: -1 } }
-        ]);
-
-        const totalHits = majorAgg.reduce((sum, item) => sum + item.count, 0) || 1;
-        const allMajors = majorAgg.map((item, index) => ({
-            rank: index + 1 < 10 ? `0${index + 1}` : `${index + 1}`,
-            name: item._id,
-            count: item.count,
-            percentage: Math.round((item.count / totalHits) * 100),
-            avgMatch: item.avgMatch ? item.avgMatch.toFixed(1) : '85.0'
-        }));
+        const { totalHits, allMajors } = await aggregateRecommendedMajors();
 
         return res.json({
             success: true,
@@ -390,15 +483,38 @@ const getAllRecommendedMajorsAPI = async (req, res) => {
 // 4. API xem thông tin tuyển sinh ngành học
 const getMajorDetailAPI = async (req, res) => {
     try {
-        const majorName = decodeURIComponent(req.params.majorName);
+        const rawMajorName = req.params.majorName || '';
+        let majorName = rawMajorName;
+        try {
+            majorName = decodeURIComponent(rawMajorName);
+        } catch (_) {
+            majorName = rawMajorName;
+        }
         const escapedName = majorName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const safeRegex = new RegExp(escapedName, 'i');
 
         const [admissions, evalStats] = await Promise.all([
             Admission.find({ tenNganh: { $regex: safeRegex } }).limit(6).lean(),
             KetQuaDanhGia.aggregate([
-                { $unwind: '$nganhHoc' },
-                { $match: { nganhHoc: { $regex: safeRegex } } },
+                {
+                    $project: {
+                        majors: {
+                            $cond: [
+                                { $gt: [{ $size: { $ifNull: ['$nganhHoc', []] } }, 0] },
+                                '$nganhHoc',
+                                {
+                                    $map: {
+                                        input: { $ifNull: ['$riasec27.ml.top3', []] },
+                                        as: 'm',
+                                        in: '$$m.major_name_vi'
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+                { $unwind: '$majors' },
+                { $match: { majors: { $regex: safeRegex } } },
                 { $count: 'totalMatches' }
             ])
         ]);
@@ -435,7 +551,7 @@ const getRealtimeMetricsAPI = async (req, res) => {
             KetQuaDanhGia.countDocuments(),
             TinTuc.countDocuments(),
             User.countDocuments({ createdAt: { $gt: sinceDate } }),
-            ChiTietDanhGia.countDocuments({ thoiGian: { $gt: sinceDate } }),
+            countEvaluationsSince(sinceDate),
             countRecordsSince(TinTuc, 'pubDate', sinceDate),
             buildWeeklySparklines()
         ]);
