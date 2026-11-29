@@ -196,7 +196,7 @@ exports.updateNews = async (req, res) => {
         const article = await TinTuc.findByIdAndUpdate(
             req.params.id,
             { $set: data },
-            { new: true, runValidators: true }
+            { returnDocument: 'after', runValidators: true }
         );
         if (!article) return res.status(404).json({ success: false, message: 'Không tìm thấy bài viết.' });
         invalidateNewsCache();
@@ -217,7 +217,7 @@ exports.setNewsStatus = async (req, res) => {
         const article = await TinTuc.findByIdAndUpdate(
             req.params.id,
             { $set: { trangThai: req.body.trangThai } },
-            { new: true, runValidators: true }
+            { returnDocument: 'after', runValidators: true }
         ).select('_id trangThai');
         if (!article) return res.status(404).json({ success: false, message: 'Không tìm thấy bài viết.' });
         invalidateNewsCache();

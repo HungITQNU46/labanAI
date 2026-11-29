@@ -48,6 +48,25 @@ after(async()=>{
  if(originals){history.save=originals.save;pipeline.evaluateProfile=originals.evaluate;Result.find=originals.find;Result.findOne=originals.findOne;Detail.find=originals.detailFind;}
  if(server){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
 });
+test('history uses Mongoose returnDocument after without changing atomic upsert or ownership',async t=>{
+ const h=options(),user={id:'synthetic-after-options'};let captured;
+ t.mock.method(Result.collection,'findOneAndUpdate',async(filter,update,settings)=>{
+  captured={filter,update,settings};
+  assert.equal(settings.returnDocument,'after');assert.equal(Object.hasOwn(settings,'new'),false);
+  assert.equal(settings.upsert,true);assert.equal(settings.maxTimeMS,3000);
+  assert.deepEqual(settings.writeConcern,{w:'majority',wtimeoutMS:3000});
+  assert.equal(filter.id_nguoiDung,user.id);
+  return JSON.parse(JSON.stringify(update.$setOnInsert));
+ });
+ const ModelProxy={db:{readyState:1},findOneAndUpdate:(...args)=>{
+  assert.equal(args[2].runValidators,true);return Result.findOneAndUpdate(...args);
+ }};
+ const saved=await history.createHistoryService(ModelProxy).save(user,h,answers,realResult.ml_ranking);
+ assert.equal(saved.status,'SAVED',JSON.stringify({status:saved.status,code:saved.code,settings:captured?.settings}));assert.deepEqual(saved.snapshot.top3,realResult.ml_ranking.top3);
+ assert.equal(captured.update.$setOnInsert.id_nguoiDung,user.id);
+ assert.ok(!Object.hasOwn(captured.update.$setOnInsert.riasec27,'answers'));
+});
+
 test('automatic summary requires a session and valid requestId; forged identity and legacy consent are rejected',async()=>{
  const count=rows.size;
  assert.equal((await post('',{answers})).status,401);

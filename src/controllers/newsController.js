@@ -82,7 +82,7 @@ exports.getNewsDetail = async (req, res) => {
         const article = await TinTuc.findOneAndUpdate(
             { _id: req.params.id, trangThai: true },
             { $inc: { views: 1 } },
-            { new: true }
+            { returnDocument: 'after' }
         ).select('title link html_str snippet author pubDate image views likes').lean();
 
         if (!article) {

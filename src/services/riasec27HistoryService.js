@@ -46,7 +46,7 @@ function createHistoryService(Model=Result){
             const document={_id:id,id_nguoiDung:owner,instrument:'RIASEC27',thoiGian:new Date(),inputDigest:digest,nganhHoc:ml.top3.map(m=>m.major_name_vi),tiLe:[],riasec27:snapshot};
             let stored;
             try{
-                stored=await Model.findOneAndUpdate({_id:id,id_nguoiDung:owner},{$setOnInsert:document},{upsert:true,new:true,runValidators:true,maxTimeMS:3000,writeConcern:{w:'majority',wtimeoutMS:3000}}).select('+inputDigest').lean();
+                stored=await Model.findOneAndUpdate({_id:id,id_nguoiDung:owner},{$setOnInsert:document},{upsert:true,returnDocument: 'after',runValidators:true,maxTimeMS:3000,writeConcern:{w:'majority',wtimeoutMS:3000}}).select('+inputDigest').lean();
             }catch(error){
                 if(error.code!==11000)throw error;
                 stored=await Model.findOne({_id:id,id_nguoiDung:owner}).select('+inputDigest').maxTimeMS(3000).lean();
