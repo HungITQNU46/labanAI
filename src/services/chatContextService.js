@@ -77,8 +77,7 @@ async function buildPersonalizedSystemPrompt(userId, mode = 'general') {
         profileSection += `\n- Thông tin bổ sung: ${JSON.stringify(user.profile)}`;
     }
 
-    let assessmentSection = 'Người dùng CHƯA làm bài đánh giá hướng nghiệp trên hệ thống. Hãy tư vấn nhiệt tình và khéo léo gợi ý họ vào mục "Đánh giá năng lực" (/evaluation) để có phân tích chính xác hơn.';
-    if (latestResult) {
+let assessmentSection = 'Người dùng CHƯA làm bài đánh giá hướng nghiệp trên hệ thống. Hãy tư vấn nhiệt tình và khéo léo gợi ý họ vào mục [Đánh giá hướng nghiệp](/evaluation) trên thanh menu bên trái để làm bài khảo sát.';    if (latestResult) {
         const majorsText = latestResult.nganhHoc
             .map((name, i) => `${name} (${latestResult.tiLe?.[i] ?? '?'}%)`)
             .join(', ');
@@ -110,7 +109,9 @@ ${admissionSection}
 [QUY TẮC TRẢ LỜI]
 - Xưng hô gần gũi ("mình" - "bạn" hoặc gọi tên người dùng).
 - Trả lời rõ ràng, có cấu trúc (dùng in đậm **...**, gạch đầu dòng - hoặc bảng Markdown khi so sánh).
-- Dựa sát vào dữ liệu hồ sơ và bài đánh giá của người dùng khi họ hỏi về bản thân.`;
+- Dựa sát vào dữ liệu hồ sơ và bài đánh giá của người dùng khi họ hỏi về bản thân.
+- Về giao diện web la bàn.ai: Thanh menu bên trái chỉ có các mục: "Trang chủ", "Đánh giá hướng nghiệp", "ChatBot AI", "Tin tức", "Hướng dẫn", "Về chúng tôi".
+- KHÔNG tự bịa tính năng không có thật (như app di động, đăng ký khóa học...) và KHÔNG hiển thị đường dẫn thô như "/evaluation" (nếu cần dẫn link, hãy viết dạng [Đánh giá hướng nghiệp](/evaluation)).`;
 }
 
 module.exports = { buildPersonalizedSystemPrompt };
