@@ -7,13 +7,15 @@ async function main(){
  const pipeline=require('../src/services/riasec27Service');
  const answers=[5,5,2,5,5,1,1,2,4,2,1,2,5,2,2,4,4,1,3,5,2,2,4,2,4,5,4],answers2=[1,2,5,2,3,4,5,5,1,5,5,3,2,5,2,1,2,4,3,3,5,2,2,3,3,2,3];
  const real=[await pipeline.evaluateProfile(answers),await pipeline.evaluateProfile(answers2)];
- const explanation=require('../src/services/grokExplanation');let providerMode='success',providerCalls=0,explainRequests=0,lastExplanationBody;
- const groq=explanation.createExplanationService({config:()=>({provider:'groq',apiKey:providerMode==='missing'?undefined:'gsk_synthetic-browser',model:'synthetic-browser-model'}),fetchImpl:async(url,options)=>{
+ const explanation=require('../src/services/grokExplanation');let providerMode='success',providerCalls=0,explainRequests=0,lastExplanationBody;let providerTime=Date.now();
+ const groq=explanation.createExplanationService({now:()=>providerTime,config:()=>({provider:'groq',apiKey:providerMode==='missing'?undefined:'gsk_synthetic-browser',model:'synthetic-browser-model'}),fetchImpl:async(url,options)=>{
   providerCalls++;const body=JSON.parse(options.body),context=JSON.parse(body.messages[1].content);
   for(const key of ['answers','user','userId','sessionId','email','phone'])assert.equal(Object.hasOwn(context,key),false);
   assert.ok(!JSON.stringify(body).includes('synthetic-A'));assert.ok(!JSON.stringify(body).includes('gsk_synthetic-browser'));
+  if(providerMode==='429')return new Response('PRIVATE_QUOTA_DETAIL',{status:429,headers:{'Retry-After':'60','x-ratelimit-remaining-tokens':'0','x-ratelimit-reset-tokens':'1m'}});
   if(['401','500'].includes(providerMode))return new Response('PRIVATE_PROVIDER_DETAIL',{status:Number(providerMode)});
-  const output={explanations:context.majors.map(m=>({major_id:m.major_id,rank:m.rank,evidence_domains:['E','S'],reason:providerMode==='html'?'<script>window.groqInjected=true</script>':'Hồ sơ RIASEC đã xử lý có nét tương đồng với nghề đại diện được cung cấp.',explore:'Tìm hiểu chương trình đào tạo, học thử môn nền tảng và trao đổi với người tư vấn.'})),limitations:'Kết quả định hướng nghiên cứu, chưa được kiểm chứng; Pearson không phải phần trăm phù hợp và không dự đoán trúng tuyển.'};
+  const entry=()=>({evidence_domains:['E','S'],reason:providerMode==='html'?'<script>window.groqInjected=true</script>':'Hồ sơ RIASEC đã xử lý có nét tương đồng với nghề đại diện được cung cấp.',explore:'Tìm hiểu chương trình đào tạo, học thử môn nền tảng và trao đổi với người tư vấn.'});
+  const output={rank1:entry(),rank2:entry(),rank3:entry()};
   return new Response(JSON.stringify({object:'chat.completion',choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(output)}}]}));
  }});explanation.mintContext=groq.mintContext;explanation.explain=groq.explain;
  const rows=new Map(),q=value=>({select(){return this;},sort(){return this;},limit(){return this;},maxTimeMS(){return this;},async lean(){return structuredClone(value);}});
@@ -23,21 +25,22 @@ async function main(){
  pipeline.evaluateProfile=async raw=>{const values=pipeline.validateAndOrderAnswers(raw);return structuredClone(real[values[0]===1?1:0]);};
  const Result=require('../src/models/assessResultModel'),Detail=require('../src/models/assessDetailModel');
  Result.find=f=>q([...rows.values()].filter(r=>matches(r,f)));Result.findOne=f=>q([...rows.values()].find(r=>matches(r,f))||null);Detail.find=()=>q([]);
- const express=require('express'),session=require('express-session'),app=express(),controller=require('../src/controllers/riasec27Controller'),historyController=require('../src/controllers/evaluationHistoryController');
+ const express=require('express'),session=require('express-session'),app=express();
  app.set('view engine','ejs');app.set('views',path.join(__dirname,'../src/views'));app.use(express.json());app.use(express.static(path.join(__dirname,'../public')));
  app.use(session({secret:randomUUID(),resave:false,saveUninitialized:false}));app.use((req,res,next)=>{res.locals.currentUser=req.session.user||null;next();});
  app.get('/test/login/:user',(req,res)=>{req.session.user={id:'synthetic-'+req.params.user,name:'Test user',role:'user'};res.json({ok:true});});
  app.get('/test/logout',(req,res)=>req.session.destroy(()=>res.json({ok:true})));
  const submissions=[];let holdEvaluation=false,releaseEvaluation;
- const gate=require('../src/middleware/riasec27PreviewGate').riasec27PreviewGate,auth=require('../src/middleware/authMiddleware').requireAuth;
- app.get('/evaluation',auth,gate,(req,res)=>res.render('pages/evaluation',{title:'Evaluation',isAllowedPreview:true,questionnaireData:JSON.stringify(pipeline.getQuestionnaire())}));
- app.post('/api/riasec27/evaluate',gate,async(req,res)=>{
-  submissions.push({authenticated:!!req.session?.user,id:req.session?.user?.id,body:structuredClone(req.body)});
-  if(holdEvaluation)await new Promise(resolve=>{releaseEvaluation=resolve;});
-  return controller.evaluateAnswers(req,res);
+ // Instrument requests without replacing the application's actual router or controllers.
+ app.use(async(req,res,next)=>{
+  if(req.method==='POST'&&req.path==='/api/riasec27/evaluate'){
+   submissions.push({authenticated:!!req.session?.user,id:req.session?.user?.id,body:structuredClone(req.body)});
+   if(holdEvaluation)await new Promise(resolve=>{releaseEvaluation=resolve;});
+  }
+  if(req.method==='POST'&&req.path==='/api/riasec27/explain'){explainRequests++;lastExplanationBody=structuredClone(req.body);}
+  next();
  });
- app.post('/api/riasec27/explain',gate,(req,res)=>{explainRequests++;lastExplanationBody=structuredClone(req.body);return controller.explainResult(req,res);});
- app.get('/evaluation/history',auth,historyController.getEvaluationHistory);app.get('/api/riasec27/history/:id',historyController.getHistoryResult);
+ app.use(require('../src/routes/web'));
  const server=await new Promise(r=>{const s=app.listen(0,'127.0.0.1',()=>r(s));}),origin='http://127.0.0.1:'+server.address().port;
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'labanai-history-browser-'));
  const browser=spawn('C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',['--headless=new','--disable-gpu','--no-first-run','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+dir,'about:blank'],{windowsHide:true,stdio:'ignore'});
@@ -112,6 +115,18 @@ async function main(){
  }
  await ev("document.getElementById('btn-create-ai-explanation').click()");await wait("!document.getElementById('btn-create-ai-explanation').disabled");assert.equal(providerCalls,1);
  await ev("document.getElementById('riasec27-form').dispatchEvent(new Event('submit',{cancelable:true,bubbles:true}))");await wait("!document.getElementById('btn-submit-riasec').disabled");assert.equal(rows.size,1);
+ // New context from the explicit survey replay above; history snapshot remains immutable.
+ const quotaRows=JSON.stringify([...rows.values()]),quotaMlCalls=submissions.length,quotaCalls=providerCalls;
+ providerMode='429';
+ await ev("document.getElementById('btn-explain-ai').click();document.getElementById('ai-explanation-consent').click();document.getElementById('btn-create-ai-explanation').click()");
+ await wait("!document.getElementById('btn-create-ai-explanation').disabled && document.getElementById('ai-explanation-status').textContent.includes('Chưa thể tạo')");
+ assert.equal(providerCalls,quotaCalls+1);assert.equal(await ev("document.querySelectorAll('#ai-explanation-content > div').length"),0);
+ assert.equal(await ev("document.querySelectorAll('.top3-card').length"),3);
+ assert.equal(await ev("document.body.textContent.includes('PRIVATE_QUOTA_DETAIL')"),false);
+ await ev("document.getElementById('btn-create-ai-explanation').click()");await wait("!document.getElementById('btn-create-ai-explanation').disabled");
+ assert.equal(providerCalls,quotaCalls+1);assert.equal(submissions.length,quotaMlCalls);assert.equal(JSON.stringify([...rows.values()]),quotaRows);
+ providerTime+=60001;providerMode='success';
+ console.log('QUOTA_BROWSER_PASS: safe 429, no completion or cached success, cooldown blocks another provider call, ML/history unchanged.');
  const first=[...rows.values()][0];await navigate('/evaluation/history');await wait("document.querySelectorAll('[data-history-card]').length===1");
  await call('Page.reload');await wait("document.querySelectorAll('[data-history-card]').length===1");
  await navigate('/test/logout');await login('A');await navigate('/evaluation/history');await wait("document.querySelectorAll('[data-history-card]').length===1");

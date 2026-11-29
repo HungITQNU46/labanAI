@@ -1,7 +1,7 @@
 'use strict';
 const { isPreviewEnabled } = require('../../middleware/riasec27PreviewGate');
 const { RESEARCH_STATUS, ExplanationError } = require('./constants');
-const { sameKeys, validateExplanation } = require('./explanationValidator');
+const { sameKeys, mapGroqOutput, validateExplanation } = require('./explanationValidator');
 const { createContextStore } = require('./explanationContext');
 const { createGroqClient, readSettings } = require('./groqClient');
 
@@ -28,7 +28,7 @@ function createExplanationService({ fetchImpl, now = Date.now, config = () => ({
         try {
             const output = await client.request(context, settings);
             contexts.verifyContext(owner, body.context_token); // Also reject a result that expired while awaiting Groq.
-            state.result = { status: 'SUCCESS', provider: 'groq', research_status: RESEARCH_STATUS, ...validateExplanation(output, context) };
+            state.result = { status: 'SUCCESS', provider: 'groq', research_status: RESEARCH_STATUS, ...validateExplanation(mapGroqOutput(output, context), context) };
             return structuredClone(state.result);
         } finally { active--; }
     }

@@ -17,6 +17,16 @@ function outputFor(context) {
     })),limitations:'Kết quả định hướng nghiên cứu, chưa được kiểm chứng và không thay thế tư vấn hướng nghiệp.'};
 }
 function responseFor(output) {
+    if(output && Array.isArray(output.explanations)){
+        const wire={};if(output.limitations!==outputFor({majors:[]}).limitations)wire.limitations=output.limitations;
+        for(const [i,e]of output.explanations.entries()){
+            const {major_id,rank,...text}=e;
+            if(major_id!==ml.top3[i]?.major_id||rank!==ml.top3[i]?.rank)text.major_id=major_id;
+            wire['rank'+(i+1)]=text;
+        }
+        for(const k of Object.keys(output))if(!['explanations','limitations'].includes(k))wire[k]=output[k];
+        output=wire;
+    }
     return new Response(JSON.stringify({object:'chat.completion',model:'configured-test-model',choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content:JSON.stringify(output)}}]}),{status:200});
 }
 function fakeProvider(capture=[], transform=value=>value) {
@@ -94,7 +104,7 @@ test('grok module: schema locks each major id and rank and requires exactly thre
     const {responseSchema}=require('../src/services/grokExplanation/explanationValidator');
     const store=createContextStore(),context=store.verifyContext(owner,store.mintContext(owner,ml));
     const schema=responseSchema(context.majors),request=buildGroqRequest(context,'configured-test-model');
-    assert.ok(request.messages[0].content.includes(JSON.stringify(schema)));
+    assert.ok(request.messages[0].content.includes(JSON.stringify(request.response_format.json_schema.schema)));
     const array=schema.properties.explanations;
     assert.equal(array.minItems,3);assert.equal(array.maxItems,3);
     assert.deepEqual(array.prefixItems.map(e=>[e.properties.major_id.const,e.properties.rank.const]),ml.top3.map(m=>[m.major_id,m.rank]));
@@ -125,8 +135,8 @@ test('Groq: sends minimal aggregate context to Chat Completions with JSON mode, 
     const calls=[],s=createExplanationService({config,fetchImpl:fakeProvider(calls)});
     const result=await s.explain(owner,{context_token:s.mintContext(owner,ml),consent:true});
     assert.equal(calls.length,1);assert.equal(calls[0].url,'https://api.groq.com/openai/v1/chat/completions');
-    assert.equal(calls[0].body.model,'configured-test-model');assert.equal(calls[0].body.store,false);
-    assert.equal(calls[0].body.response_format.type,'json_object');assert.equal(calls[0].options.redirect,'error');
+    assert.equal(calls[0].body.model,'configured-test-model');assert.equal(Object.hasOwn(calls[0].body,'store'),false);
+    assert.equal(calls[0].body.response_format.type,'json_schema');assert.equal(calls[0].options.redirect,'error');
     assert.equal(calls[0].options.headers.Authorization,'Bearer gsk_synthetic-test-key');
     assert.equal(calls[0].body.stream,false);assert.equal(calls[0].body.n,1);assert.equal(result.provider,'groq');
     assert.ok(!JSON.stringify(calls[0].body).includes(config().apiKey));
@@ -210,6 +220,40 @@ test('Groq: Retry-After seconds/date/default suppress requests without automatic
         time+=2;assert.equal((await s.explain(owner,body)).status,'SUCCESS');assert.equal(calls,2);
     }
 });
+test('Groq 429 headers: only bounded numeric/duration diagnostics, no completion parsing or retry',async t=>{
+    const logs=t.mock.method(console,'warn',()=>{});
+    const {createGroqClient}=require('../src/services/grokExplanation/groqClient');
+    let calls=0;const at=Date.UTC(2026,0,1);
+    const headers=new Headers({'retry-after':'2','x-ratelimit-remaining-requests':'0','x-ratelimit-remaining-tokens':'123',
+        'x-ratelimit-reset-requests':'2m59.56s','x-ratelimit-reset-tokens':'7.66s','authorization':'PRIVATE_SECRET'});
+    const response={status:429,headers};Object.defineProperty(response,'body',{get(){throw Error('429 body must not be parsed');}});
+    const client=createGroqClient({now:()=>at,fetchImpl:async()=>{calls++;return response;}});
+    await assert.rejects(client.request({majors:ml.top3},config()),e=>e.code==='PROVIDER_QUOTA_OR_RATE_LIMIT'&&e.retryAfterSeconds===2);
+    await assert.rejects(client.request({majors:ml.top3},config()),e=>e.code==='PROVIDER_QUOTA_OR_RATE_LIMIT');assert.equal(calls,1);
+    assert.deepEqual(logs.mock.calls[0].arguments[1],{httpStatus:429,code:'PROVIDER_QUOTA_OR_RATE_LIMIT',requestId:'UNAVAILABLE',retryAfterMs:2000,remainingRequests:0,remainingTokens:123,resetRequestsMs:179560,resetTokensMs:7660});
+    assert.ok(!JSON.stringify(logs.mock.calls).includes('PRIVATE_'));
+    for(const value of ['PRIVATE_SECRET','-1','Infinity','999999999999999999999','<script>','25h']){
+        const badHeaders=new Headers(Object.fromEntries(['retry-after','x-ratelimit-remaining-requests','x-ratelimit-remaining-tokens','x-ratelimit-reset-requests','x-ratelimit-reset-tokens'].map(k=>[k,value])));
+        const bad=createGroqClient({now:()=>at,fetchImpl:async()=>({status:429,headers:badHeaders})});
+        await assert.rejects(bad.request({majors:ml.top3},config()),e=>e.code==='PROVIDER_QUOTA_OR_RATE_LIMIT');
+        const entry=logs.mock.calls.at(-1).arguments[1];
+        for(const key of ['retryAfterMs','remainingRequests','remainingTokens','resetRequestsMs','resetTokensMs'])assert.equal(entry[key],null);
+    }
+    const dated=createGroqClient({now:()=>at,fetchImpl:async()=>({status:429,headers:new Headers({'retry-after':new Date(at+5000).toUTCString()})})});
+    await assert.rejects(dated.request({majors:ml.top3},config()),e=>e.code==='PROVIDER_QUOTA_OR_RATE_LIMIT');
+    assert.equal(logs.mock.calls.at(-1).arguments[1].retryAfterMs,5000);
+});
+
+test('Groq 429 does not poison success cache; recovery requires a later explicit request',async()=>{
+    let time=1000000,calls=0;
+    const s=createExplanationService({now:()=>time,config,fetchImpl:async(url,options)=>{calls++;if(calls===1)return new Response('NOT_A_COMPLETION',{status:429,headers:{'Retry-After':'2'}});return fakeProvider()(url,options);}});
+    const body={context_token:s.mintContext(owner,ml),consent:true};
+    await assert.rejects(s.explain(owner,body),e=>e.code==='PROVIDER_QUOTA_OR_RATE_LIMIT');
+    await assert.rejects(s.explain(owner,body),e=>e.code==='PROVIDER_QUOTA_OR_RATE_LIMIT');assert.equal(calls,1);
+    time+=2001;const result=await s.explain(owner,body);assert.equal(result.status,'SUCCESS');assert.equal(calls,2);
+    await s.explain(owner,body);assert.equal(calls,2);
+});
+
 test('Groq: environment requires GROQ key and explicit model; never falls back to XAI or a retired default',async()=>{
     const names=['AI_EXPLANATION_PROVIDER','GROQ_API_KEY','GROQ_MODEL','XAI_API_KEY'],old=Object.fromEntries(names.map(n=>[n,process.env[n]]));
     try{
@@ -249,9 +293,232 @@ test('Groq: rejects truncated, multi-choice, tool/refusal, Responses API and mal
         await assert.rejects(s.explain(owner,{context_token:s.mintContext(owner,ml),consent:true}),e=>e.code.startsWith('PROVIDER_'));
     }
 });
+
+test('Groq diagnostics: distinguish envelope, message and JSON failures without logging provider content',async t=>{
+    const warnings=t.mock.method(console,'warn',()=>{});
+    const {createGroqClient}=require('../src/services/grokExplanation/groqClient');
+    const good={object:'chat.completion',choices:[{index:0,finish_reason:'stop',message:{role:'assistant',content:'{}'}}]};
+    const cases=[
+        ['{private-provider-text','RESPONSE_JSON_PARSE'],
+        [JSON.stringify({private:'private-provider-text'}),'CHAT_COMPLETION_ENVELOPE'],
+        [JSON.stringify({...good,choices:[{...good.choices[0],finish_reason:'length'}]}),'FINISH_REASON'],
+        [JSON.stringify({...good,choices:[{...good.choices[0],message:{role:'user',content:'private-provider-text'}}]}),'ASSISTANT_MESSAGE'],
+        [JSON.stringify({...good,choices:[{...good.choices[0],message:{role:'assistant',content:'{private-provider-text'}}]}),'CONTENT_JSON_PARSE']
+    ];
+    for(const [body,reason] of cases){
+        const client=createGroqClient({fetchImpl:async()=>new Response(body)});
+        await assert.rejects(client.request({majors:ml.top3},config()),e=>e.validationReason===reason&&!e.message.includes('private-provider-text'));
+    }
+    assert.equal(warnings.mock.callCount(),cases.length);
+    for(const call of warnings.mock.calls){
+        assert.deepEqual(Object.keys(call.arguments[1]).sort(),['code','reason']);
+        assert.ok(!JSON.stringify(call.arguments).includes('private-provider-text'));
+        assert.ok(!JSON.stringify(call.arguments).includes(config().apiKey));
+    }
+});
+
+test('Groq diagnostics: report schema and field failures while research status remains metadata',()=>{
+    const {createContextStore}=require('../src/services/grokExplanation/explanationContext');
+    const {validateExplanation}=require('../src/services/grokExplanation/explanationValidator');
+    const store=createContextStore(),context=structuredClone(store.verifyContext(owner,store.mintContext(owner,ml)));
+    context.research_status='RESEARCH_ONLY - TOP3_NOT_VALIDATED';
+    assert.equal(validateExplanation(outputFor(context),context).explanations.length,3);
+    for(const [mutate,reason] of [
+        [out=>{out.extra=true;},'ROOT_SCHEMA'],
+        [out=>{delete out.explanations[0].evidence_domains;},'ENTRY_SCHEMA'],
+        [out=>{out.explanations[0].rank=99;},'RANK_OR_MAJOR'],
+        [out=>{out.explanations[0].evidence_domains=['X','R'];},'EVIDENCE_DOMAINS'],
+        [out=>{out.explanations[0].reason='x'.repeat(451);},'REASON_LENGTH'],
+        [out=>{out.explanations[0].explore='x'.repeat(351);},'EXPLORE_LENGTH'],
+        [out=>{out.limitations='Kết quả đã được kiểm chứng.';},'RESEARCH_LIMITATIONS']
+    ]){const out=outputFor(context);mutate(out);assert.throws(()=>validateExplanation(out,context),e=>e.validationReason===reason);}
+    store.clear();
+});
 test('explanation: provider timeout is bounded',async()=>{
     const s=createExplanationService({config,timeoutMs:20,fetchImpl:(_,options)=>new Promise((resolve,reject)=>options.signal.addEventListener('abort',()=>reject(Error('aborted'))))});
     await assert.rejects(s.explain(owner,{context_token:s.mintContext(owner,ml),consent:true}),e=>e.code==='PROVIDER_TIMEOUT');
+});
+
+test('Groq request audit: GPT OSS request uses strict structured outputs without incompatible reasoning parameters',()=>{
+    const {buildGroqRequest}=require('../src/services/grokExplanation/explanationPrompt');
+    const request=buildGroqRequest({majors:ml.top3},'openai/gpt-oss-20b');
+    assert.deepEqual(Object.keys(request).sort(),['max_completion_tokens','messages','model','n','reasoning_effort','response_format','stream','temperature']);
+    assert.equal(Object.hasOwn(request,'store'),false);
+    assert.equal(request.response_format.type,'json_schema');assert.equal(request.response_format.json_schema.strict,true);assert.equal(request.response_format.json_schema.name,'riasec27_explanation');
+    assert.equal(request.n,1);assert.equal(request.stream,false);assert.equal(request.max_completion_tokens,1500);
+    assert.equal(request.reasoning_effort,'low');
+    for(const key of ['reasoning_format','include_reasoning','json_schema','strict'])assert.equal(Object.hasOwn(request,key),false);
+    const {responseSchema}=require('../src/services/grokExplanation/explanationValidator');
+    const schema=responseSchema(ml.top3);
+    assert.equal(schema.additionalProperties,false);
+    assert.deepEqual(schema.required.sort(),Object.keys(schema.properties).sort());
+    for(const entry of schema.properties.explanations.prefixItems){assert.equal(entry.additionalProperties,false);assert.deepEqual(entry.required.slice().sort(),Object.keys(entry.properties).sort());}
+});
+
+test('Groq strict schema uses documented keywords and retains backend checks for identity and bounds',()=>{
+    const {groqOutputSchema,validateExplanation}=require('../src/services/grokExplanation/explanationValidator');
+    const {createContextStore}=require('../src/services/grokExplanation/explanationContext');
+    const store=createContextStore(),context=store.verifyContext(owner,store.mintContext(owner,ml));
+    const schema=groqOutputSchema(context.majors);
+    function inspect(node){
+        for(const key of Object.keys(node))assert.ok(['type','additionalProperties','required','properties','items','enum','anyOf'].includes(key),key);
+        if(node.type==='object'){assert.equal(node.additionalProperties,false);assert.deepEqual(node.required.slice().sort(),Object.keys(node.properties).sort());Object.values(node.properties).forEach(inspect);}
+        if(node.items)inspect(node.items);if(node.anyOf)node.anyOf.forEach(inspect);
+    }
+    inspect(schema);
+    assert.deepEqual(schema.required,['rank1','rank2','rank3']);
+    const accepted=validateExplanation(outputFor(context),context);
+    assert.deepEqual(Object.keys(accepted).sort(),['explanations','limitations']);
+    for(const [i,item]of accepted.explanations.entries()){assert.deepEqual(Object.keys(item).sort(),['explore','major_id','rank','reason']);assert.ok(item.reason.includes(context.majors[i].soc_code));assert.ok(item.reason.includes(context.majors[i].pearson_r.toFixed(2)));}
+    for(const change of [out=>{out.explanations.reverse();},out=>{out.explanations.pop();},out=>{out.explanations[0].pearson_r=0.99;},out=>{out.explanations[0].soc_code='FAKE';},out=>{out.explanations[0].reason='x'.repeat(451);},out=>{out.explanations[0].evidence_domains=['R','R'];}]){
+        const out=outputFor(context);change(out);assert.throws(()=>validateExplanation(out,context),ExplanationError);
+    }
+    store.clear();
+});
+
+test('Groq fixed positions bind backend identity and reject provider metadata or unsafe content',()=>{
+    const {mapGroqOutput,validateExplanation}=require('../src/services/grokExplanation/explanationValidator');
+    const {createContextStore}=require('../src/services/grokExplanation/explanationContext');
+    const store=createContextStore(),context=store.verifyContext(owner,store.mintContext(owner,ml));
+    const wire={};
+    outputFor(context).explanations.forEach(({major_id,rank,...text},i)=>{wire['rank'+(i+1)]=text;});
+    const mapped=mapGroqOutput(wire,context);
+    assert.deepEqual(mapped.explanations.map(e=>[e.major_id,e.rank]),context.majors.map(m=>[m.major_id,m.rank]));
+    assert.equal(validateExplanation(mapped,context).explanations.length,3);
+    for(const key of ['major_id','rank','pearson_r','soc_code','research_status']){
+        const bad=structuredClone(wire);bad.rank1[key]='FORGED';assert.throws(()=>mapGroqOutput(bad,context),ExplanationError);
+    }
+    for(const mutate of [out=>{delete out.rank2;},out=>{out.rank4=out.rank1;},out=>{out.research_status='VALIDATED';}]){const bad=structuredClone(wire);mutate(bad);assert.throws(()=>mapGroqOutput(bad,context),ExplanationError);}
+    for(const mutate of [out=>{out.rank1.evidence_domains=['X'];},out=>{out.rank1.reason='Guaranteed 99% success';},out=>{out.limitations='VALIDATED';}]){const bad=structuredClone(wire);mutate(bad);assert.throws(()=>validateExplanation(mapGroqOutput(bad,context),context),ExplanationError);}
+    store.clear();
+});
+
+test('Groq limitations: backend notice is validated, immutable by provider and research-only',async()=>{
+    const {RESEARCH_STATUS,RESEARCH_LIMITATIONS}=require('../src/services/grokExplanation/constants');
+    const {mapGroqOutput,validateExplanation,groqOutputSchema}=require('../src/services/grokExplanation/explanationValidator');
+    const {createContextStore}=require('../src/services/grokExplanation/explanationContext');
+    const store=createContextStore(),context=store.verifyContext(owner,store.mintContext(owner,ml));
+    const wire={};outputFor(context).explanations.forEach(({major_id,rank,...text},i)=>{wire['rank'+(i+1)]=text;});
+    assert.equal(Object.hasOwn(groqOutputSchema().properties,'limitations'),false);
+    assert.equal(validateExplanation(mapGroqOutput(wire,context),context).limitations,RESEARCH_LIMITATIONS);
+    assert.match(RESEARCH_LIMITATIONS,/nghiên cứu/iu);assert.match(RESEARCH_LIMITATIONS,/chưa (?:được )?kiểm chứng/iu);
+    assert.throws(()=>mapGroqOutput({...wire,limitations:'VALIDATED'},context),ExplanationError);
+    assert.throws(()=>mapGroqOutput(wire,{...context,research_status:'VALIDATED'}),ExplanationError);
+    const s=createExplanationService({config,fetchImpl:fakeProvider()});
+    const result=await s.explain(owner,{context_token:s.mintContext(owner,ml),consent:true});
+    assert.equal(result.research_status,RESEARCH_STATUS);assert.equal(result.limitations,RESEARCH_LIMITATIONS);
+    for(const claim of ['Mô hình đã được xác thực trên học sinh Việt Nam.','Kết quả đã được kiểm chứng.','The model is scientifically validated.','Guaranteed career success.']){
+        const bad=createExplanationService({config,fetchImpl:fakeProvider([],out=>{out.explanations[0].reason=claim;return out;})});
+        await assert.rejects(bad.explain(owner,{context_token:bad.mintContext(owner,ml),consent:true}),e=>e.code==='PROVIDER_UNSAFE_RESPONSE');
+    }
+    store.clear();
+});
+
+test('Groq prompt matches provider-owned text schema and preserves locked runtime limits',()=>{
+ const {buildGroqRequest}=require('../src/services/grokExplanation/explanationPrompt');
+ const request=buildGroqRequest({majors:ml.top3},'openai/gpt-oss-20b');
+ const text=request.messages[0].content;
+ assert.ok(!text.includes('Giữ nguyên major_id và rank'));
+ assert.ok(text.includes('Không sinh lại các trường này'));
+ assert.ok(text.includes('reason từ 8 đến 450 ký tự'));
+ assert.ok(text.includes('explore từ 8 đến 350 ký tự'));
+ assert.ok(text.includes('Không sinh trường limitations'));
+ assert.deepEqual(request.response_format.json_schema.schema.required,['rank1','rank2','rank3']);
+ assert.equal(request.max_completion_tokens,1500);assert.equal(request.reasoning_effort,'low');
+ assert.equal(Object.hasOwn(request,'reasoning_format'),false);
+});
+
+test('Groq network boundary: multiple actual synthetic profiles retain strict wire contract and backend facts',async()=>{
+    const second=(await mlService.evaluateProfile([1,2,5,2,3,4,5,5,1,5,5,3,2,5,2,1,2,4,3,3,5,2,2,3,3,2,3])).ml_ranking;
+    assert.equal(second.status,'SUCCESS');
+    assert.notDeepEqual(second.top3.map(m=>m.major_id),ml.top3.map(m=>m.major_id));
+    let sharedSchema,sharedSystem;
+    for(const profile of [ml,second]){
+        const before=JSON.stringify(profile),calls=[];
+        const s=createExplanationService({config,fetchImpl:fakeProvider(calls)});
+        // responseFor intentionally validates identity against the fixture being exercised.
+        const originalMl=ml;ml=profile;
+        try{
+            const token=s.mintContext(owner,profile),body={context_token:token,consent:true};
+            const result=await s.explain(owner,body);await s.explain(owner,body);
+            assert.equal(calls.length,1);
+            const {url,options,body:wire,context}=calls[0];
+            assert.equal(url,'https://api.groq.com/openai/v1/chat/completions');
+            assert.equal(options.method,'POST');assert.equal(options.redirect,'error');assert.ok(options.signal instanceof AbortSignal);
+            assert.equal(wire.response_format.type,'json_schema');assert.equal(wire.response_format.json_schema.strict,true);
+            if(sharedSchema===undefined){sharedSchema=JSON.stringify(wire.response_format);sharedSystem=wire.messages[0].content;}
+            else{assert.equal(JSON.stringify(wire.response_format),sharedSchema);assert.equal(wire.messages[0].content,sharedSystem);}
+            assert.deepEqual(wire.response_format.json_schema.schema.required,['rank1','rank2','rank3']);
+            assert.equal(wire.max_completion_tokens,1500);assert.equal(Object.hasOwn(wire,'store'),false);
+            assert.equal(wire.reasoning_effort,'low');
+            assert.deepEqual(context.majors.map(m=>m.major_id),profile.top3.map(m=>m.major_id));
+            for(const k of ['answers','userId','sessionId','cookie','email'])assert.equal(Object.hasOwn(context,k),false);
+            for(const [i,e]of result.explanations.entries()){
+                assert.equal(e.major_id,profile.top3[i].major_id);assert.equal(e.rank,profile.top3[i].rank);
+                assert.ok(e.reason.includes(profile.top3[i].soc_code));assert.ok(e.reason.includes(profile.top3[i].pearson_r.toFixed(2)));
+            }
+            assert.equal(JSON.stringify(profile),before);
+        }finally{ml=originalMl;}
+    }
+});
+
+test('Groq runtime: A/B payloads already contain low without a transport injecting it',async()=>{
+    const second=(await mlService.evaluateProfile([1,2,5,2,3,4,5,5,1,5,5,3,2,5,2,1,2,4,3,3,5,2,2,3,3,2,3])).ml_ranking;
+    for(const profile of [ml,second]){
+        const originalMl=ml;ml=profile;
+        try{
+            let runtimeWire;const received=[],provider=fakeProvider(received);
+            // Observe the runtime payload; pass the same options through unchanged.
+            const transport=(url,options)=>{
+                runtimeWire=JSON.parse(options.body);
+                assert.equal(runtimeWire.reasoning_effort,'low');
+                return provider(url,options);
+            };
+            const s=createExplanationService({config:()=>({...config(),model:'openai/gpt-oss-20b'}),fetchImpl:transport});
+            const body={context_token:s.mintContext(owner,profile),consent:true};
+            const result=await s.explain(owner,body);await s.explain(owner,body);
+            assert.equal(received.length,1);
+            const observed=structuredClone(received[0].body);
+            assert.equal(observed.reasoning_effort,'low');
+            assert.deepEqual(observed,runtimeWire);
+            assert.equal(observed.max_completion_tokens,1500);
+            assert.equal(observed.response_format.json_schema.strict,true);
+            assert.equal(result.status,'SUCCESS');
+            assert.deepEqual(result.explanations.map(e=>[e.major_id,e.rank]),profile.top3.map(m=>[m.major_id,m.rank]));
+            const bad=createExplanationService({config,fetchImpl:fakeProvider([],out=>{out.explanations[0].reason='Pearson r = 0.99 is guaranteed';return out;})});
+            await assert.rejects(bad.explain(owner,{context_token:bad.mintContext(owner,profile),consent:true}),e=>e.code==='PROVIDER_UNSAFE_RESPONSE');
+        }finally{ml=originalMl;}
+    }
+});
+
+test('Groq diagnostics: usage and reasoning counters are observable without content or secret leakage',async t=>{
+    const logs=t.mock.method(console,'info',()=>{});
+    const {createGroqClient}=require('../src/services/grokExplanation/groqClient');
+    const data={object:'chat.completion',x_groq:{id:'req_0123456789abcdef'},usage:{completion_tokens:1500,completion_tokens_details:{reasoning_tokens:1200}},choices:[{index:0,finish_reason:'length',message:{role:'assistant',reasoning:'PRIVATE_REASONING',content:'PRIVATE_CONTENT'}}]};
+    let calls=0;const client=createGroqClient({fetchImpl:async()=>{calls++;return new Response(JSON.stringify(data));}});
+    await assert.rejects(client.request({majors:ml.top3},config()),e=>e.code==='PROVIDER_INCOMPLETE_RESPONSE');
+    assert.equal(calls,1);assert.equal(logs.mock.callCount(),1);
+    assert.deepEqual(logs.mock.calls[0].arguments[1],{httpStatus:200,requestId:'req_0123456789abcdef',finishReason:'length',completionTokens:1500,reasoningTokens:1200,reasoningPresent:true});
+    assert.ok(!JSON.stringify(logs.mock.calls).includes('PRIVATE_'));
+    assert.ok(!JSON.stringify(logs.mock.calls).includes(config().apiKey));
+});
+
+test('Groq content cannot supply numeric Pearson, O*NET or major codes in prose',async()=>{
+    for(const text of ['Pearson r = 0.999 proves this result.','O*NET-SOC: 11-1011.00 is the predicted occupation.','Mã ngành 9999999 là kết quả của bạn.']){
+        const s=createExplanationService({config,fetchImpl:fakeProvider([],out=>{out.explanations[0].reason=text;return out;})});
+        await assert.rejects(s.explain(owner,{context_token:s.mintContext(owner,ml),consent:true}),e=>e.code==='PROVIDER_UNSAFE_RESPONSE');
+    }
+});
+
+test('Groq HTTP 400 diagnostics: allowlist error classifications without leaking provider text',async t=>{
+    const warnings=t.mock.method(console,'warn',()=>{});
+    const {createGroqClient}=require('../src/services/grokExplanation/groqClient');
+    let calls=0;
+    const client=createGroqClient({fetchImpl:async()=>{calls++;return new Response(JSON.stringify({error:{type:'invalid_request_error',code:'json_validate_failed',param:'PRIVATE_PARAM',message:'PRIVATE_RESPONSE',failed_generation:'PRIVATE_GENERATION'}}),{status:400});}});
+    await assert.rejects(client.request({majors:ml.top3},config()),e=>e.code==='PROVIDER_MODEL_OR_REQUEST_INVALID');
+    assert.equal(calls,1);
+    assert.deepEqual(warnings.mock.calls[0].arguments[1],{httpStatus:400,requestId:'UNAVAILABLE',type:'invalid_request_error',code:'json_validate_failed',param:'OTHER_OR_MISSING',finishReason:'OTHER_OR_MISSING',completionTokens:null,reasoningTokens:null,reasoningPresent:false});
+    assert.ok(!JSON.stringify(warnings.mock.calls).includes('PRIVATE_'));
 });
 test('explanation: rate limit enforced before provider request',async()=>{
     const calls=[],s=createExplanationService({config,maxCallsPerMinute:1,fetchImpl:fakeProvider(calls)}),body={context_token:s.mintContext(owner,ml),consent:true};
