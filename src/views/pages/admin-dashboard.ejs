@@ -420,9 +420,9 @@
                     </div>
 
                     <!-- BẢNG DANH SÁCH TÀI KHOẢN -->
-                    <div id="accounts-table-scroll" class="overflow-auto rounded-2xl border border-navy/10 bg-white/70">
-                        <table class="min-w-full text-left text-sm text-navy">
-                            <thead class="bg-slate-50 text-xs uppercase tracking-[0.12em] text-muted select-none">
+                    <div id="accounts-table-scroll" class="overflow-auto rounded-3xl border border-slate-200/90 bg-white shadow-[0_12px_32px_-12px_rgba(15,23,42,0.12)]">
+    <table class="min-w-full text-left text-sm text-navy">
+        <thead class="sticky top-0 z-10 border-b border-slate-200/80 bg-slate-50/95 text-xs uppercase tracking-[0.12em] text-slate-500 backdrop-blur-sm select-none">
                                 <tr>
                                     <th class="px-4 py-3 font-bold w-12 text-center">
                                         <input type="checkbox" id="check-all-users" onchange="toggleSelectAllUsers(this)" class="rounded border-slate-300 text-cyan focus:ring-cyan cursor-pointer w-4 h-4" title="Chọn tất cả" />
@@ -441,7 +441,7 @@
                                         const isUserRole = (u.role || 'user') === 'user';
                                         const uId = String(u._id || u.id);
                                     %>
-                                    <tr id="user-row-<%= uId %>" data-user-id="<%= uId %>" data-name="<%= (u.hoTen || '').toLowerCase() %>" data-email="<%= (u.email || '').toLowerCase() %>" data-role="<%= u.role || 'user' %>" data-status="<%= isActive ? 'active' : 'locked' %>" class="user-row border-t border-navy/5 hover:bg-slate-50/60 transition-colors">
+                                    <tr id="user-row-<%= uId %>" data-user-id="<%= uId %>" data-name="<%= (u.hoTen || '').toLowerCase() %>" data-email="<%= (u.email || '').toLowerCase() %>" data-role="<%= u.role || 'user' %>" data-status="<%= isActive ? 'active' : 'locked' %>" class="user-row border-t border-slate-100 bg-white hover:bg-cyan/[0.04] transition-colors">
                                         <td class="px-4 py-3 text-center">
                                             <input type="checkbox" value="<%= uId %>" onchange="handleUserCheckboxChange()" class="user-row-checkbox rounded border-slate-300 text-cyan focus:ring-cyan cursor-pointer w-4 h-4" />
                                         </td>
